@@ -1,0 +1,12 @@
+{
+  "name": "universal-3d-engine",
+  "version": "1.0.0",
+  "description": "Modular 13-stage Universal 3D Reconstruction Engine",
+  "main": "orchestrator/pipeline.js",
+  "scripts": {
+    "build:native": "cmake -S native/cpp_geom -B native/build && cmake --build native/build --config Release",
+    "run:milestone1": "node orchestrator/pipeline.js --max-stage 5",
+    "run:full": "node orchestrator/pipeline.js --max-stage 12",
+    "viewer": "npx serve -l 3000 ."
+  }
+}

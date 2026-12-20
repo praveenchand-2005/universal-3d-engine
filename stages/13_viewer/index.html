@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Universal 3D Engine — Inspector</title>
+  <style>
+    body { margin: 0; background: #111; color: #eee; font-family: monospace; overflow: hidden; }
+    #hud { position: fixed; top: 12px; left: 12px; background: rgba(0,0,0,0.75); padding: 10px 14px; border-radius: 6px; }
+    button { margin-top: 6px; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <div id="stats">Loading model...</div>
+    <button id="toggleWire">Toggle Wireframe</button>
+  </div>
+  <script type="importmap">
+    { "imports": {
+      "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+      "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+    }}
+  </script>
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x16161a);
+    const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.01, 1000);
+    camera.position.set(2, 1.5, 2.5);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.setPixelRatio(devicePixelRatio);
+    document.body.appendChild(renderer.domElement);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x333344, 1.2));
+    const dir = new THREE.DirectionalLight(0xffffff, 1.8);
+    dir.position.set(4, 6, 4);
+    scene.add(dir);
+    scene.add(new THREE.GridHelper(10, 20));
+
+    const modelUrl = new URLSearchParams(location.search).get('model');
+    let loadedRoot = null, wire = false;
+
+    if (modelUrl) {
+      new GLTFLoader().load(modelUrl, (gltf) => {
+        loadedRoot = gltf.scene;
+        const box = new THREE.Box3().setFromObject(loadedRoot);
+        const center = box.getCenter(new THREE.Vector3());
+        loadedRoot.position.sub(center);
+        scene.add(loadedRoot);
+
+        let tris = 0;
+        loadedRoot.traverse(o => { if (o.isMesh) tris += o.geometry.index ? o.geometry.index.count / 3 : o.geometry.attributes.position.count / 3; });
+        document.getElementById('stats').dataset.tris = Math.round(tris);
+      });
+    }
+
+    document.getElementById('toggleWire').onclick = () => {
+      wire = !wire;
+      loadedRoot?.traverse(o => { if (o.isMesh) o.material.wireframe = wire; });
+    };
+
+    let frames = 0, last = performance.now(), fps = 0;
+    function animate() {
+      requestAnimationFrame(animate);
+      controls.update();
+      renderer.render(scene, camera);
+      frames++;
+      const now = performance.now();
+      if (now - last >= 500) {
+        fps = Math.round((frames * 1000) / (now - last));
+        frames = 0; last = now;
+        const tris = document.getElementById('stats').dataset.tris || 0;
+        document.getElementById('stats').textContent = `FPS: ${fps} | Triangles: ${tris} | Draw Calls: ${renderer.info.render.calls}`;
+      }
+    }
+    animate();
+    addEventListener('resize', () => {
+      camera.aspect = innerWidth / innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(innerWidth, innerHeight);
+    });
+  </script>
+</body>
+</html>

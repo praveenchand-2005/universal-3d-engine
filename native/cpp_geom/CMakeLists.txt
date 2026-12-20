@@ -1,0 +1,15 @@
+cmake_minimum_required(VERSION 3.16)
+project(universal_3d_geom LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+add_executable(stage08_fusion stage08_fusion.cpp)
+add_executable(stage11_optimize stage11_optimize.cpp)
+
+if(MSVC)
+  target_compile_options(stage08_fusion PRIVATE /O2)
+  target_compile_options(stage11_optimize PRIVATE /O2)
+else()
+  target_compile_options(stage08_fusion PRIVATE -O3)
+  target_compile_options(stage11_optimize PRIVATE -O3)
+endif()

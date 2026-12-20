@@ -1,0 +1,8 @@
+jobs/
+native/build/
+node_modules/
+__pycache__/
+*.pyc
+.venv/
+venv/
+.DS_Store
