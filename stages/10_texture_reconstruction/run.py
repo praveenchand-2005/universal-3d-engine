@@ -62,6 +62,7 @@ def run_scene_photo_projection(s9: dict, out_dir: Path) -> dict:
         metallicRoughnessTexture=mr_img,
         metallicFactor=1.0,
         roughnessFactor=1.0,
+        doubleSided=True,
     )
     textured = trimesh.Trimesh(
         vertices=np.asarray(mesh.vertices, dtype=np.float32),
@@ -83,6 +84,7 @@ def run_scene_photo_projection(s9: dict, out_dir: Path) -> dict:
         "texture_size": max(albedo_rgb.size),
         "uv_backend": "direct_photo_projection",
         "bake_mode": "scene_photo_pbr",
+        "double_sided": True,
     }
 
 

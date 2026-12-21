@@ -118,7 +118,7 @@ def run_scene_depth_mesh(manifest: dict, out_ply: Path, out_dir: Path) -> dict:
     uv_x, uv_y = np.meshgrid(u, v)
     uvs = np.stack([uv_x, uv_y], axis=-1).reshape(-1, 2)
 
-    # Build triangles, skipping extreme depth-discontinuity tears (sky vs pillar edges)
+    # Build triangles, strictly cutting depth-discontinuity tears & far-depth sky sheets
     idx = np.arange(gh * gw, dtype=np.int32).reshape(gh, gw)
     i00 = idx[:-1, :-1].ravel()
     i10 = idx[:-1, 1:].ravel()
@@ -126,17 +126,27 @@ def run_scene_depth_mesh(manifest: dict, out_ply: Path, out_dir: Path) -> dict:
     i11 = idx[1:, 1:].ravel()
 
     z_flat = d_smooth.ravel()
-    jump_thresh = float(os.environ.get("SCENE_TEAR_THRESHOLD", "0.14"))
+    jump_thresh = float(os.environ.get("SCENE_TEAR_THRESHOLD", "0.035"))
+    far_clip = float(os.environ.get("SCENE_FAR_CLIP", "0.08"))
+
+    # Clip sky / ultra-far background pixels (lowest normalized depth values)
+    far_ok = z_flat >= far_clip
 
     t1 = np.stack([i00, i01, i10], axis=-1)
     t1_ok = (
-        (np.abs(z_flat[i00] - z_flat[i01]) < jump_thresh)
+        far_ok[i00]
+        & far_ok[i01]
+        & far_ok[i10]
+        & (np.abs(z_flat[i00] - z_flat[i01]) < jump_thresh)
         & (np.abs(z_flat[i00] - z_flat[i10]) < jump_thresh)
         & (np.abs(z_flat[i01] - z_flat[i10]) < jump_thresh)
     )
     t2 = np.stack([i10, i01, i11], axis=-1)
     t2_ok = (
-        (np.abs(z_flat[i10] - z_flat[i01]) < jump_thresh)
+        far_ok[i10]
+        & far_ok[i01]
+        & far_ok[i11]
+        & (np.abs(z_flat[i10] - z_flat[i01]) < jump_thresh)
         & (np.abs(z_flat[i10] - z_flat[i11]) < jump_thresh)
         & (np.abs(z_flat[i01] - z_flat[i11]) < jump_thresh)
     )
@@ -160,6 +170,8 @@ def run_scene_depth_mesh(manifest: dict, out_ply: Path, out_dir: Path) -> dict:
         "source_image": str(rgb_path),
         "backend": "scene_depth_relief_photoproj",
         "grid_size": [gw, gh],
+        "tear_threshold": jump_thresh,
+        "far_clip": far_clip,
         "geometry_source": "inferred_depth_relief",
         "vertices": len(o3d_mesh.vertices),
         "triangles": len(o3d_mesh.triangles),
