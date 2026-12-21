@@ -1,4 +1,4 @@
-import argparse, os, re, sys, types
+import argparse, gc, os, re, sys, types
 from pathlib import Path
 import numpy as np
 import open3d as o3d
@@ -38,10 +38,8 @@ def _install_torchmcubes_shim():
 
 
 def _remap_triposr_state_dict(sd: dict, model_keys: set) -> dict:
-    """Remap legacy transformers ViT keys in TripoSR checkpoint to newer transformers naming."""
     if not any("image_tokenizer.model.layers." in k for k in model_keys):
         return sd
-
     replacements = [
         (r"^image_tokenizer\.model\.encoder\.layer\.(\d+)\.attention\.attention\.query\.", r"image_tokenizer.model.layers.\1.attention.q_proj."),
         (r"^image_tokenizer\.model\.encoder\.layer\.(\d+)\.attention\.attention\.key\.", r"image_tokenizer.model.layers.\1.attention.k_proj."),
@@ -68,6 +66,67 @@ def keep_largest_component_trimesh(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
     if not parts:
         return mesh
     return max(parts, key=lambda m: len(m.faces))
+
+
+def run_hunyuan3d(rgba_path: Path, out_ply: Path, out_dir: Path) -> dict:
+    import torch
+
+    hy_dir = os.environ.get("HUNYUAN3D_DIR", "")
+    if hy_dir and Path(hy_dir).exists() and hy_dir not in sys.path:
+        sys.path.insert(0, hy_dir)
+
+    from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline
+
+    model_id = os.environ.get("HUNYUAN3D_MODEL", "tencent/Hunyuan3D-2mini")
+    subfolder = os.environ.get("HUNYUAN3D_SUBFOLDER", "hunyuan3d-dit-v2-mini")
+    octree_res = int(os.environ.get("HUNYUAN3D_OCTREE", "380"))
+    steps = int(os.environ.get("HUNYUAN3D_STEPS", "50"))
+
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
+        model_id,
+        subfolder=subfolder,
+        variant="fp16",
+    )
+    pipe.to(device)
+
+    rgba = Image.open(rgba_path).convert("RGBA")
+    gen = torch.Generator(device=device).manual_seed(42)
+    mesh = pipe(
+        image=rgba,
+        num_inference_steps=steps,
+        octree_resolution=octree_res,
+        num_chunks=20000,
+        generator=gen,
+        output_type="trimesh",
+    )[0]
+
+    del pipe
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    mesh = keep_largest_component_trimesh(mesh)
+
+    # Save binary GLB (native for Hunyuan3D-Paint) and ASCII PLY (for C++ Stage 11)
+    raw_glb = out_dir / "raw_mesh.glb"
+    mesh.export(raw_glb)
+
+    o3d_mesh = o3d.geometry.TriangleMesh()
+    o3d_mesh.vertices = o3d.utility.Vector3dVector(np.asarray(mesh.vertices, dtype=np.float64))
+    o3d_mesh.triangles = o3d.utility.Vector3iVector(np.asarray(mesh.faces, dtype=np.int32))
+    o3d_mesh.compute_vertex_normals()
+    o3d.io.write_triangle_mesh(str(out_ply), o3d_mesh, write_ascii=True)
+
+    return {
+        "mesh_ply": str(out_ply),
+        "mesh_glb": str(raw_glb),
+        "backend": "hunyuan3d_2mini",
+        "octree_resolution": octree_res,
+        "geometry_source": "inferred",
+        "vertices": len(o3d_mesh.vertices),
+        "triangles": len(o3d_mesh.triangles),
+    }
 
 
 def run_triposr(rgba_path: Path, out_ply: Path, out_dir: Path) -> dict:
@@ -109,20 +168,16 @@ def run_triposr(rgba_path: Path, out_ply: Path, out_dir: Path) -> dict:
         meshes = model.extract_mesh(scene_codes, has_vertex_color=True, resolution=resolution)
 
     mesh = keep_largest_component_trimesh(meshes[0])
-
-    # Volume-preserving Taubin smoothing to remove marching-cubes stair-stepping
     try:
         trimesh.smoothing.filter_taubin(mesh, lamb=0.35, nu=-0.36, iterations=3)
     except Exception:
         pass
 
-    # Save neural scene code & native-space vertices for Stage 10 2048px neural UV baking
     scene_code_path = out_dir / "scene_code.pt"
     raw_verts_path = out_dir / "triposr_native_verts.npy"
     torch.save(scene_codes[0].detach().cpu(), scene_code_path)
     np.save(raw_verts_path, np.asarray(mesh.vertices, dtype=np.float32))
 
-    # Rotate from TripoSR Z-up to standard glTF Y-up
     rot = trimesh.transformations.rotation_matrix(-np.pi / 2.0, [1, 0, 0])
     mesh.apply_transform(rot)
 
@@ -190,10 +245,20 @@ def main():
 
     if manifest["input_path"] == "PATH_A_SINGLE_IMAGE":
         rgba_path = Path(manifest["stages"]["03_segmentation"]["masks"][0]["rgba"])
+        info = None
+        # Priority 1: Hunyuan3D-2mini (high-detail DiT geometry)
         try:
-            info = run_triposr(rgba_path, out_ply, out_dir)
+            info = run_hunyuan3d(rgba_path, out_ply, out_dir)
         except Exception as e:
-            print(f"[Stage 09] TripoSR unavailable ({e}); falling back to Poisson.", flush=True)
+            print(f"[Stage 09] Hunyuan3D-2 unavailable ({e}); trying TripoSR.", flush=True)
+        # Priority 2: TripoSR
+        if info is None:
+            try:
+                info = run_triposr(rgba_path, out_ply, out_dir)
+            except Exception as e:
+                print(f"[Stage 09] TripoSR unavailable ({e}); falling back to Poisson.", flush=True)
+        # Priority 3: Open3D Poisson
+        if info is None:
             cloud_path = Path(manifest["stages"]["07_point_cloud"]["ply"])
             info = run_poisson(cloud_path, out_ply, manifest["geometry_source"])
     else:
