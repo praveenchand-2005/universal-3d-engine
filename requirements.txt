@@ -1,9 +1,13 @@
 pillow>=10.0
 opencv-python>=4.9
 numpy>=1.26
+scipy>=1.11
+scikit-image>=0.22
 rembg>=2.0.56
 torch>=2.3
 transformers>=4.44
+einops>=0.7
+omegaconf>=2.3
+huggingface_hub>=0.23
 open3d>=0.18
 trimesh>=4.4
-xatlas>=0.0.9
