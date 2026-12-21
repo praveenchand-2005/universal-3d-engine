@@ -19,7 +19,7 @@ def run_single_image_depth(img_path: Path, out_dir: Path) -> dict:
     png_path = out_dir / f"{img_path.stem}_depth16.png"
     np.save(npy_path, depth_np)
 
-    norm = (depth_np - depth_np.min()) / (depth_np.ptp() + 1e-8)
+    norm = (depth_np - depth_np.min()) / (np.ptp(depth_np) + 1e-8)
     Image.fromarray((norm * 65535).astype(np.uint16)).save(png_path)
     return {
         "mode": "single_image_depth",
