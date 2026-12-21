@@ -88,6 +88,7 @@ def run_triposr(rgba_path: Path, out_ply: Path) -> dict:
     ckpt_path = hf_hub_download("stabilityai/TripoSR", "model.ckpt")
 
     cfg = OmegaConf.load(cfg_path)
+    OmegaConf.resolve(cfg)
     model = TSR(cfg)
     raw_sd = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     sd = _remap_triposr_state_dict(raw_sd, set(model.state_dict().keys()))
