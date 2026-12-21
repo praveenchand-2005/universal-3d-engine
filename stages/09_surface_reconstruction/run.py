@@ -76,8 +76,9 @@ def run_scene_depth_mesh(manifest: dict, out_ply: Path, out_dir: Path) -> dict:
 
     # Locate the original preprocessed image
     frames = manifest["stages"].get("02_preprocessing", {}).get("frames", [])
-    if frames and Path(frames[0]).exists():
-        rgb_path = Path(frames[0])
+    first_frame = frames[0]["path"] if frames and isinstance(frames[0], dict) else (frames[0] if frames else "")
+    if first_frame and Path(first_frame).exists():
+        rgb_path = Path(first_frame)
     else:
         rgb_path = Path(manifest["stages"]["03_segmentation"]["masks"][0]["rgba"])
 
