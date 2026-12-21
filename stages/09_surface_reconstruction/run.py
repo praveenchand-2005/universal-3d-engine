@@ -70,7 +70,7 @@ def keep_largest_component_trimesh(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
     return max(parts, key=lambda m: len(m.faces))
 
 
-def run_triposr(rgba_path: Path, out_ply: Path) -> dict:
+def run_triposr(rgba_path: Path, out_ply: Path, out_dir: Path) -> dict:
     import torch
     from huggingface_hub import hf_hub_download
     from omegaconf import OmegaConf
@@ -99,16 +99,29 @@ def run_triposr(rgba_path: Path, out_ply: Path) -> dict:
 
     rgba = Image.open(rgba_path).convert("RGBA")
     rgba = resize_foreground(rgba, 0.85)
-    # Composite on neutral 50% gray background as expected by TripoSR
     arr = np.array(rgba, dtype=np.float32) / 255.0
     rgb = arr[:, :, :3] * arr[:, :, 3:4] + (1.0 - arr[:, :, 3:4]) * 0.5
     inp = Image.fromarray((rgb * 255.0).clip(0, 255).astype(np.uint8))
 
+    resolution = int(os.environ.get("TRIPOSR_RESOLUTION", "320"))
     with torch.no_grad():
         scene_codes = model([inp], device=device)
-        meshes = model.extract_mesh(scene_codes, has_vertex_color=True, resolution=256)
+        meshes = model.extract_mesh(scene_codes, has_vertex_color=True, resolution=resolution)
 
     mesh = keep_largest_component_trimesh(meshes[0])
+
+    # Volume-preserving Taubin smoothing to remove marching-cubes stair-stepping
+    try:
+        trimesh.smoothing.filter_taubin(mesh, lamb=0.35, nu=-0.36, iterations=3)
+    except Exception:
+        pass
+
+    # Save neural scene code & native-space vertices for Stage 10 2048px neural UV baking
+    scene_code_path = out_dir / "scene_code.pt"
+    raw_verts_path = out_dir / "triposr_native_verts.npy"
+    torch.save(scene_codes[0].detach().cpu(), scene_code_path)
+    np.save(raw_verts_path, np.asarray(mesh.vertices, dtype=np.float32))
+
     # Rotate from TripoSR Z-up to standard glTF Y-up
     rot = trimesh.transformations.rotation_matrix(-np.pi / 2.0, [1, 0, 0])
     mesh.apply_transform(rot)
@@ -126,7 +139,10 @@ def run_triposr(rgba_path: Path, out_ply: Path) -> dict:
 
     return {
         "mesh_ply": str(out_ply),
+        "scene_code_pt": str(scene_code_path),
+        "native_verts_npy": str(raw_verts_path),
         "backend": "triposr",
+        "resolution": resolution,
         "geometry_source": "inferred",
         "vertices": len(o3d_mesh.vertices),
         "triangles": len(o3d_mesh.triangles),
@@ -175,7 +191,7 @@ def main():
     if manifest["input_path"] == "PATH_A_SINGLE_IMAGE":
         rgba_path = Path(manifest["stages"]["03_segmentation"]["masks"][0]["rgba"])
         try:
-            info = run_triposr(rgba_path, out_ply)
+            info = run_triposr(rgba_path, out_ply, out_dir)
         except Exception as e:
             print(f"[Stage 09] TripoSR unavailable ({e}); falling back to Poisson.", flush=True)
             cloud_path = Path(manifest["stages"]["07_point_cloud"]["ply"])
