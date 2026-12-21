@@ -1,4 +1,4 @@
-import argparse, os, sys, types
+import argparse, os, re, sys, types
 from pathlib import Path
 import numpy as np
 import open3d as o3d
@@ -37,6 +37,32 @@ def _install_torchmcubes_shim():
     sys.modules["torchmcubes"] = shim
 
 
+def _remap_triposr_state_dict(sd: dict, model_keys: set) -> dict:
+    """Remap legacy transformers ViT keys in TripoSR checkpoint to newer transformers naming."""
+    if not any("image_tokenizer.model.layers." in k for k in model_keys):
+        return sd
+
+    replacements = [
+        (r"^image_tokenizer\.model\.encoder\.layer\.(\d+)\.attention\.attention\.query\.", r"image_tokenizer.model.layers.\1.attention.q_proj."),
+        (r"^image_tokenizer\.model\.encoder\.layer\.(\d+)\.attention\.attention\.key\.", r"image_tokenizer.model.layers.\1.attention.k_proj."),
+        (r"^image_tokenizer\.model\.encoder\.layer\.(\d+)\.attention\.attention\.value\.", r"image_tokenizer.model.layers.\1.attention.v_proj."),
+        (r"^image_tokenizer\.model\.encoder\.layer\.(\d+)\.attention\.output\.dense\.", r"image_tokenizer.model.layers.\1.attention.o_proj."),
+        (r"^image_tokenizer\.model\.encoder\.layer\.(\d+)\.intermediate\.dense\.", r"image_tokenizer.model.layers.\1.mlp.fc1."),
+        (r"^image_tokenizer\.model\.encoder\.layer\.(\d+)\.output\.dense\.", r"image_tokenizer.model.layers.\1.mlp.fc2."),
+        (r"^image_tokenizer\.model\.encoder\.layer\.(\d+)\.layernorm_before\.", r"image_tokenizer.model.layers.\1.layernorm_before."),
+        (r"^image_tokenizer\.model\.encoder\.layer\.(\d+)\.layernorm_after\.", r"image_tokenizer.model.layers.\1.layernorm_after."),
+    ]
+    remapped = {}
+    for k, v in sd.items():
+        new_k = k
+        for pat, rep in replacements:
+            if re.match(pat, new_k):
+                new_k = re.sub(pat, rep, new_k)
+                break
+        remapped[new_k] = v
+    return remapped
+
+
 def keep_largest_component_trimesh(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
     parts = mesh.split(only_watertight=False)
     if not parts:
@@ -46,6 +72,8 @@ def keep_largest_component_trimesh(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
 
 def run_triposr(rgba_path: Path, out_ply: Path) -> dict:
     import torch
+    from huggingface_hub import hf_hub_download
+    from omegaconf import OmegaConf
 
     tsr_dir = os.environ.get("TRIPOSR_DIR", "")
     if tsr_dir and Path(tsr_dir).exists() and tsr_dir not in sys.path:
@@ -56,13 +84,17 @@ def run_triposr(rgba_path: Path, out_ply: Path) -> dict:
     from tsr.utils import resize_foreground
 
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
-    model = TSR.from_pretrained(
-        "stabilityai/TripoSR",
-        config_name="config.yaml",
-        weight_name="model.ckpt",
-    )
+    cfg_path = hf_hub_download("stabilityai/TripoSR", "config.yaml")
+    ckpt_path = hf_hub_download("stabilityai/TripoSR", "model.ckpt")
+
+    cfg = OmegaConf.load(cfg_path)
+    model = TSR(cfg)
+    raw_sd = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    sd = _remap_triposr_state_dict(raw_sd, set(model.state_dict().keys()))
+    model.load_state_dict(sd, strict=True)
     model.renderer.set_chunk_size(8192)
     model.to(device)
+    model.eval()
 
     rgba = Image.open(rgba_path).convert("RGBA")
     rgba = resize_foreground(rgba, 0.85)
@@ -80,7 +112,6 @@ def run_triposr(rgba_path: Path, out_ply: Path) -> dict:
     rot = trimesh.transformations.rotation_matrix(-np.pi / 2.0, [1, 0, 0])
     mesh.apply_transform(rot)
 
-    # Export ASCII PLY with vertex colors so Stage 10 & C++ Stage 11 can both read it
     o3d_mesh = o3d.geometry.TriangleMesh()
     o3d_mesh.vertices = o3d.utility.Vector3dVector(np.asarray(mesh.vertices, dtype=np.float64))
     o3d_mesh.triangles = o3d.utility.Vector3iVector(np.asarray(mesh.faces, dtype=np.int32))
@@ -110,7 +141,6 @@ def run_poisson(cloud_path: Path, out_ply: Path, geom_source: str) -> dict:
     densities = np.asarray(densities)
     mesh.remove_vertices_by_mask(densities < np.quantile(densities, 0.05))
 
-    # Strip disconnected floating islands; keep largest connected component
     tri_clusters, cluster_n_tris, _ = mesh.cluster_connected_triangles()
     tri_clusters = np.asarray(tri_clusters)
     cluster_n_tris = np.asarray(cluster_n_tris)
