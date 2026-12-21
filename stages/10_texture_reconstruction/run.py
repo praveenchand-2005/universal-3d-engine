@@ -25,13 +25,65 @@ def _generate_pbr_maps(albedo_u8: np.ndarray) -> tuple[Image.Image, Image.Image,
 
     hsv = cv2.cvtColor(albedo_u8, cv2.COLOR_RGB2HSV).astype(np.float32) / 255.0
     sat = hsv[:, :, 1]
-    rough = np.clip(0.80 - 0.35 * sat - 0.12 * (1.0 - gray), 0.28, 0.92)
+    rough = np.clip(0.82 - 0.32 * sat - 0.10 * (1.0 - gray), 0.32, 0.94)
     rough_u8 = (rough * 255.0).astype(np.uint8)
 
-    metallic_u8 = np.full_like(rough_u8, 12, dtype=np.uint8)
+    metallic_u8 = np.full_like(rough_u8, 10, dtype=np.uint8)
     mr_u8 = np.stack([np.full_like(rough_u8, 255), rough_u8, metallic_u8], axis=-1)
 
     return Image.fromarray(normal_u8), Image.fromarray(rough_u8), Image.fromarray(mr_u8)
+
+
+def run_scene_photo_projection(s9: dict, out_dir: Path) -> dict:
+    """Attach the exact original photograph as a crisp 2048px+ PBR albedo with derived normal & roughness maps."""
+    mesh = trimesh.load(s9["mesh_ply"], process=False)
+    uvs = np.load(s9["scene_uvs_npy"])
+    src_img = Image.open(s9["source_image"]).convert("RGB")
+
+    # Preserve up to 2048px native sharpness from the real photograph
+    max_tex = int(os.environ.get("TEXTURE_SIZE", "2048"))
+    if max(src_img.size) > max_tex:
+        src_img.thumbnail((max_tex, max_tex), Image.Resampling.LANCZOS)
+
+    albedo_rgb = src_img
+    albedo_path = out_dir / "albedo.png"
+    normal_path = out_dir / "normal.png"
+    rough_path = out_dir / "roughness.png"
+    albedo_rgb.save(albedo_path)
+
+    normal_img, rough_img, mr_img = _generate_pbr_maps(np.array(albedo_rgb))
+    normal_img.save(normal_path)
+    rough_img.save(rough_path)
+
+    pbr_mat = trimesh.visual.material.PBRMaterial(
+        name="scene_photo_pbr",
+        baseColorTexture=albedo_rgb,
+        normalTexture=normal_img,
+        metallicRoughnessTexture=mr_img,
+        metallicFactor=1.0,
+        roughnessFactor=1.0,
+    )
+    textured = trimesh.Trimesh(
+        vertices=np.asarray(mesh.vertices, dtype=np.float32),
+        faces=np.asarray(mesh.faces, dtype=np.int32),
+        visual=trimesh.visual.TextureVisuals(uv=uvs, material=pbr_mat),
+        process=False,
+    )
+    glb_path = out_dir / "mesh.glb"
+    obj_path = out_dir / "mesh.obj"
+    textured.export(glb_path)
+    textured.export(obj_path)
+
+    return {
+        "glb": str(glb_path),
+        "obj": str(obj_path),
+        "albedo": str(albedo_path),
+        "normal": str(normal_path),
+        "roughness": str(rough_path),
+        "texture_size": max(albedo_rgb.size),
+        "uv_backend": "direct_photo_projection",
+        "bake_mode": "scene_photo_pbr",
+    }
 
 
 def run_hunyuan3d_paint(mesh_path: Path, rgba_path: Path, out_dir: Path) -> dict:
@@ -45,7 +97,6 @@ def run_hunyuan3d_paint(mesh_path: Path, rgba_path: Path, out_dir: Path) -> dict
     from hy3dgen.shapegen import FaceReducer, FloaterRemover, DegenerateFaceRemover
 
     mesh = trimesh.load(str(mesh_path), force="mesh")
-    # Clean & decimate to optimal face budget (~40k) for crisp multi-view UV baking
     for proc in (FloaterRemover(), DegenerateFaceRemover()):
         try:
             mesh = proc(mesh)
@@ -75,7 +126,6 @@ def run_hunyuan3d_paint(mesh_path: Path, rgba_path: Path, out_dir: Path) -> dict
     glb_path = out_dir / "mesh.glb"
     obj_path = out_dir / "mesh.obj"
 
-    # Extract painted baseColor image & attach PBR normal + metallicRoughness maps
     albedo_img = None
     if hasattr(painted.visual, "material") and painted.visual.material is not None:
         mat = painted.visual.material
@@ -252,7 +302,9 @@ def main():
     out_dir.mkdir(exist_ok=True)
 
     info = None
-    if manifest["input_path"] == "PATH_A_SINGLE_IMAGE":
+    if s9.get("backend") == "scene_depth_relief_photoproj" and s9.get("scene_uvs_npy"):
+        info = run_scene_photo_projection(s9, out_dir)
+    elif manifest["input_path"] == "PATH_A_SINGLE_IMAGE":
         rgba_path = Path(manifest["stages"]["03_segmentation"]["masks"][0]["rgba"])
         mesh_src = Path(s9.get("mesh_glb") or s9["mesh_ply"])
         try:

@@ -1,5 +1,6 @@
 import argparse, gc, os, re, sys, types
 from pathlib import Path
+import cv2
 import numpy as np
 import open3d as o3d
 import trimesh
@@ -10,7 +11,6 @@ from common.stage_io import load_manifest, save_manifest
 
 
 def _install_torchmcubes_shim():
-    """Provide a scikit-image marching_cubes shim if torchmcubes is not compiled."""
     try:
         import torchmcubes  # noqa: F401
         return
@@ -68,6 +68,103 @@ def keep_largest_component_trimesh(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
     return max(parts, key=lambda m: len(m.faces))
 
 
+def run_scene_depth_mesh(manifest: dict, out_ply: Path, out_dir: Path) -> dict:
+    """Build a crisp, UV-aligned architectural/landscape depth mesh directly from the full photo & depth map."""
+    depth_info = manifest["stages"]["05_depth_calibration"]
+    depth_npy = Path(depth_info["depth_npy"])
+    depth = np.load(depth_npy).astype(np.float32)
+
+    # Locate the original preprocessed image
+    frames = manifest["stages"].get("02_preprocessing", {}).get("frames", [])
+    if frames and Path(frames[0]).exists():
+        rgb_path = Path(frames[0])
+    else:
+        rgb_path = Path(manifest["stages"]["03_segmentation"]["masks"][0]["rgba"])
+
+    img = np.array(Image.open(rgb_path).convert("RGB"))
+    orig_h, orig_w = img.shape[:2]
+
+    # Target grid resolution: balanced for crisp columns/edges & fast real-time rendering
+    max_dim = int(os.environ.get("SCENE_GRID_RES", "512"))
+    scale = min(max_dim / max(orig_w, orig_h), 1.0)
+    gw = max(64, int(round(orig_w * scale)))
+    gh = max(64, int(round(orig_h * scale)))
+
+    d_resized = cv2.resize(depth, (gw, gh), interpolation=cv2.INTER_CUBIC)
+    c_resized = cv2.resize(img, (gw, gh), interpolation=cv2.INTER_AREA)
+
+    # Gentle bilateral filter preserves sharp architectural edges while smoothing flat sky/stone noise
+    d_min, d_max = float(np.percentile(d_resized, 1)), float(np.percentile(d_resized, 99))
+    d_norm = np.clip((d_resized - d_min) / max(d_max - d_min, 1e-6), 0.0, 1.0)
+    d_smooth = cv2.bilateralFilter(d_norm, d=5, sigmaColor=0.06, sigmaSpace=5)
+
+    # Perspective-like 3D coordinates (aspect-ratio preserving)
+    aspect = orig_w / max(orig_h, 1)
+    xs = np.linspace(-aspect, aspect, gw, dtype=np.float32)
+    ys = np.linspace(1.0, -1.0, gh, dtype=np.float32)
+    grid_x, grid_y = np.meshgrid(xs, ys)
+
+    depth_scale = float(os.environ.get("SCENE_DEPTH_SCALE", "1.35"))
+    grid_z = d_smooth * depth_scale
+
+    # Apply subtle perspective expansion so distant areas recede naturally
+    persp = 1.0 + (1.0 - d_smooth) * 0.45
+    verts = np.stack([grid_x * persp, grid_y * persp, grid_z], axis=-1).reshape(-1, 3)
+
+    # UV coordinates map 1:1 to the exact original photograph
+    u = np.linspace(0.0, 1.0, gw, dtype=np.float32)
+    v = np.linspace(1.0, 0.0, gh, dtype=np.float32)
+    uv_x, uv_y = np.meshgrid(u, v)
+    uvs = np.stack([uv_x, uv_y], axis=-1).reshape(-1, 2)
+
+    # Build triangles, skipping extreme depth-discontinuity tears (sky vs pillar edges)
+    idx = np.arange(gh * gw, dtype=np.int32).reshape(gh, gw)
+    i00 = idx[:-1, :-1].ravel()
+    i10 = idx[:-1, 1:].ravel()
+    i01 = idx[1:, :-1].ravel()
+    i11 = idx[1:, 1:].ravel()
+
+    z_flat = d_smooth.ravel()
+    jump_thresh = float(os.environ.get("SCENE_TEAR_THRESHOLD", "0.14"))
+
+    t1 = np.stack([i00, i01, i10], axis=-1)
+    t1_ok = (
+        (np.abs(z_flat[i00] - z_flat[i01]) < jump_thresh)
+        & (np.abs(z_flat[i00] - z_flat[i10]) < jump_thresh)
+        & (np.abs(z_flat[i01] - z_flat[i10]) < jump_thresh)
+    )
+    t2 = np.stack([i10, i01, i11], axis=-1)
+    t2_ok = (
+        (np.abs(z_flat[i10] - z_flat[i01]) < jump_thresh)
+        & (np.abs(z_flat[i10] - z_flat[i11]) < jump_thresh)
+        & (np.abs(z_flat[i01] - z_flat[i11]) < jump_thresh)
+    )
+    faces = np.concatenate([t1[t1_ok], t2[t2_ok]], axis=0)
+
+    # Save exact photo + UV metadata so Stage 10 can attach full-resolution photo-projected PBR maps
+    uv_path = out_dir / "scene_uvs.npy"
+    np.save(uv_path, uvs)
+
+    o3d_mesh = o3d.geometry.TriangleMesh()
+    o3d_mesh.vertices = o3d.utility.Vector3dVector(verts.astype(np.float64))
+    o3d_mesh.triangles = o3d.utility.Vector3iVector(faces.astype(np.int32))
+    vc = (c_resized.reshape(-1, 3).astype(np.float64)) / 255.0
+    o3d_mesh.vertex_colors = o3d.utility.Vector3dVector(np.clip(vc, 0.0, 1.0))
+    o3d_mesh.compute_vertex_normals()
+    o3d.io.write_triangle_mesh(str(out_ply), o3d_mesh, write_ascii=True)
+
+    return {
+        "mesh_ply": str(out_ply),
+        "scene_uvs_npy": str(uv_path),
+        "source_image": str(rgb_path),
+        "backend": "scene_depth_relief_photoproj",
+        "grid_size": [gw, gh],
+        "geometry_source": "inferred_depth_relief",
+        "vertices": len(o3d_mesh.vertices),
+        "triangles": len(o3d_mesh.triangles),
+    }
+
+
 def run_hunyuan3d(rgba_path: Path, out_ply: Path, out_dir: Path) -> dict:
     import torch
 
@@ -84,9 +181,7 @@ def run_hunyuan3d(rgba_path: Path, out_ply: Path, out_dir: Path) -> dict:
 
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
     pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
-        model_id,
-        subfolder=subfolder,
-        variant="fp16",
+        model_id, subfolder=subfolder, variant="fp16"
     )
     pipe.to(device)
 
@@ -107,8 +202,6 @@ def run_hunyuan3d(rgba_path: Path, out_ply: Path, out_dir: Path) -> dict:
         torch.cuda.empty_cache()
 
     mesh = keep_largest_component_trimesh(mesh)
-
-    # Save binary GLB (native for Hunyuan3D-Paint) and ASCII PLY (for C++ Stage 11)
     raw_glb = out_dir / "raw_mesh.glb"
     mesh.export(raw_glb)
 
@@ -243,29 +336,37 @@ def main():
     out_dir.mkdir(exist_ok=True)
     out_ply = out_dir / "raw_mesh.ply"
 
+    scene_mode = manifest["stages"].get("06_geometry_analysis", {}).get("scene_mode", "object")
+    force_mode = os.environ.get("ENGINE_MODE", "").lower().strip()
+    if force_mode in ("object", "scene"):
+        scene_mode = force_mode
+
     if manifest["input_path"] == "PATH_A_SINGLE_IMAGE":
-        rgba_path = Path(manifest["stages"]["03_segmentation"]["masks"][0]["rgba"])
-        info = None
-        # Priority 1: Hunyuan3D-2mini (high-detail DiT geometry)
-        try:
-            info = run_hunyuan3d(rgba_path, out_ply, out_dir)
-        except Exception as e:
-            print(f"[Stage 09] Hunyuan3D-2 unavailable ({e}); trying TripoSR.", flush=True)
-        # Priority 2: TripoSR
-        if info is None:
+        if scene_mode == "scene":
+            print("[Stage 09] Auto-routed to SCENE mode (depth-relief + photo projection).", flush=True)
+            info = run_scene_depth_mesh(manifest, out_ply, out_dir)
+        else:
+            print("[Stage 09] Auto-routed to OBJECT mode (Hunyuan3D-2mini).", flush=True)
+            rgba_path = Path(manifest["stages"]["03_segmentation"]["masks"][0]["rgba"])
+            info = None
             try:
-                info = run_triposr(rgba_path, out_ply, out_dir)
+                info = run_hunyuan3d(rgba_path, out_ply, out_dir)
             except Exception as e:
-                print(f"[Stage 09] TripoSR unavailable ({e}); falling back to Poisson.", flush=True)
-        # Priority 3: Open3D Poisson
-        if info is None:
-            cloud_path = Path(manifest["stages"]["07_point_cloud"]["ply"])
-            info = run_poisson(cloud_path, out_ply, manifest["geometry_source"])
+                print(f"[Stage 09] Hunyuan3D-2 unavailable ({e}); trying TripoSR.", flush=True)
+            if info is None:
+                try:
+                    info = run_triposr(rgba_path, out_ply, out_dir)
+                except Exception as e:
+                    print(f"[Stage 09] TripoSR unavailable ({e}); falling back to Poisson.", flush=True)
+            if info is None:
+                cloud_path = Path(manifest["stages"]["07_point_cloud"]["ply"])
+                info = run_poisson(cloud_path, out_ply, manifest["geometry_source"])
     else:
         fused = manifest["stages"].get("08_registration_fusion", {}).get("ply")
         cloud_path = Path(fused) if fused else Path(manifest["stages"]["07_point_cloud"]["ply"])
         info = run_poisson(cloud_path, out_ply, manifest["geometry_source"])
 
+    info["scene_mode"] = scene_mode
     manifest["stages"]["09_surface_reconstruction"] = info
     save_manifest(job_dir, manifest)
 
